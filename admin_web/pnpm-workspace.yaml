@@ -1,0 +1,11 @@
+packages:
+  - .
+
+# pnpm ≥10.26：替代旧 package.json#pnpm.onlyBuiltDependencies
+# CI 非交互安装可直接跑构建脚本，无需 pnpm approve
+allowBuilds:
+  esbuild: true
+  lightningcss: true
+  '@tanstack/devtools-vite': true
+  '@tanstack/react-router': true
+  '@tanstack/router-plugin': true

@@ -1,0 +1,161 @@
+name: Build
+
+# 仅打 v* 标签发版时构建；push main / PR 不跑
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+      # embed 目录被 gitignore；发版前必须 sync，否则 /、/install、/console、后台全 404
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            console_web/pnpm-lock.yaml
+            admin_web/pnpm-lock.yaml
+      - name: 构建并同步前端到 webembed
+        run: |
+          set -e
+          (cd console_web && pnpm install --frozen-lockfile)
+          (cd admin_web && pnpm install --frozen-lockfile)
+          make sync-web
+          test -f internal/webembed/data/index/index.html
+          test -f internal/webembed/data/index/install.html
+          test -f internal/webembed/data/console/index.html
+          test -f internal/webembed/data/admin/index.html
+      - run: go test ./...
+      - name: Build linux amd64 / arm64（注入版本与更新公钥）
+        env:
+          UPDATE_PUBKEY: ${{ secrets.MQPAY_UPDATE_PUBKEY }}
+        run: |
+          set -e
+          VERSION="${GITHUB_REF_NAME}"
+          PUBKEY="${UPDATE_PUBKEY}"
+          # 未配 Secret 时用源码 DefaultPublicKeyHex，不中断构建
+          LDFLAGS="-s -w -X mqpay/api/internal/version.Version=${VERSION}"
+          if [ -n "$PUBKEY" ]; then
+            LDFLAGS="${LDFLAGS} -X mqpay/api/internal/pkg/updater.DefaultPublicKeyHex=${PUBKEY}"
+          else
+            echo "::warning::未配置 MQPAY_UPDATE_PUBKEY，使用源码 DefaultPublicKeyHex"
+          fi
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -ldflags "${LDFLAGS}" \
+              -o "dist/mqpay-api-linux-${arch}" ./cmd/server/
+          done
+      - name: 组装 history + 签名 update.json
+        env:
+          MQPAY_SIGN_KEY: ${{ secrets.MQPAY_SIGN_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p dist
+          cd dist
+          sha256sum mqpay-api-linux-amd64 mqpay-api-linux-arm64 > SHA256SUMS
+          chmod +x mqpay-api-linux-amd64
+          cd ..
+          if [ -z "$MQPAY_SIGN_KEY" ]; then
+            echo "::warning::未配置 MQPAY_SIGN_KEY，跳过 update.json 签发（Release 仍发布二进制；在线更新需成对 Secrets）"
+            exit 0
+          fi
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          {
+            echo "## ${GITHUB_REF_NAME}"
+            echo
+            if [ -n "$PREV_TAG" ]; then
+              git log --pretty=format:'- %s' "${PREV_TAG}..${GITHUB_REF_NAME}" 2>/dev/null | head -n 40 || true
+            else
+              echo "- 首发"
+            fi
+          } > dist/CHANGELOG.md
+          python3 <<'PY'
+          import json, os, subprocess, pathlib
+          dist = pathlib.Path("dist")
+          hist_path = dist / "history.json"
+          tag = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          prev = None
+          try:
+              out = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=20"],
+                  text=True,
+              )
+              for rel in json.loads(out):
+                  if rel.get("draft") or rel.get("tag_name") == tag:
+                      continue
+                  prev = rel.get("tag_name")
+                  break
+          except Exception as e:
+              print("list releases skip:", e)
+          history = []
+          if prev:
+              try:
+                  subprocess.check_call(
+                      ["gh", "release", "download", prev, "-p", "update.json", "-O", str(dist / "prev-update.json"), "-R", repo],
+                  )
+                  prev_m = json.loads((dist / "prev-update.json").read_text(encoding="utf-8"))
+                  history.append({
+                      "version": prev_m.get("version") or prev,
+                      "channel": prev_m.get("channel") or "stable",
+                      "notes": "",
+                      "issued_at": prev_m.get("issued_at") or "",
+                  })
+                  for h in prev_m.get("history") or []:
+                      if isinstance(h, dict) and h.get("version"):
+                          history.append({
+                              "version": h["version"],
+                              "channel": h.get("channel") or "",
+                              "notes": "",
+                              "issued_at": h.get("issued_at") or h.get("date") or "",
+                          })
+              except Exception as e:
+                  print("download prev update.json skip:", e)
+          seen, dedup = set(), []
+          for h in history:
+              v = h.get("version")
+              if not v or v in seen or v == tag:
+                  continue
+              seen.add(v)
+              dedup.append(h)
+              if len(dedup) >= 30:
+                  break
+          hist_path.write_text(json.dumps(dedup, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(f"history index entries={len(dedup)} prev={prev}")
+          PY
+          cd dist
+          SIGN_ARGS=(--version "${GITHUB_REF_NAME}" --channel stable --notes-file CHANGELOG.md --dir .)
+          if [ -s history.json ] && [ "$(python3 -c 'import json;print(len(json.load(open("history.json"))))')" != "0" ]; then
+            SIGN_ARGS+=(--history-file history.json)
+          fi
+          ./mqpay-api-linux-amd64 self-update sign "${SIGN_ARGS[@]}"
+          python3 -c 'import json; m=json.load(open("update.json")); assert m.get("signature"); assert m.get("version")'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mqpay-api-binaries
+          path: dist/*
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mqpay-api-linux-amd64
+            dist/mqpay-api-linux-arm64
+            dist/SHA256SUMS
+            dist/update.json
+          generate_release_notes: true
+          # update.json 在未配 MQPAY_SIGN_KEY 时可不存在
+          fail_on_unmatched_files: false
