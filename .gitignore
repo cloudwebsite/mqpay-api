@@ -1,0 +1,33 @@
+.env
+.env.local
+api_service
+*.exe
+bin/
+dist/
+node_modules/
+internal/webembed/data/index/**
+internal/webembed/data/console/**
+internal/webembed/data/admin/**
+!internal/webembed/data/index/.gitkeep
+!internal/webembed/data/console/.gitkeep
+!internal/webembed/data/admin/.gitkeep
+!internal/webembed/data/index/README.md
+.DS_Store
+
+# 本机运维文档，不进远端
+/dev-docs/
+
+# local ops artifacts
+*.sql.gz
+backups/
+*.pem
+*.key
+
+# SQLite 本地库（DB_SQLITE_PATH）
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# CodeGraph 本地索引
+.codegraph/
