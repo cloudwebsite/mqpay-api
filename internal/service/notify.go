@@ -24,6 +24,9 @@ import (
 	"go.uber.org/fx"
 )
 
+// 商户异步通知出站 UA（与监控 App 统一，避免默认 Go-http-client / 自定义 bot 串被拦）。
+const notifyHTTPUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+
 type NotifyService struct {
 	db     *db.Client
 	log    *logger.Logger
@@ -229,7 +232,6 @@ func (s *NotifyService) deliverJob(ctx context.Context, j *ent.MerchantNotifyJob
 			s.failAttempt(ctx, j, err.Error())
 			return
 		}
-		req.Header.Set("User-Agent", "mqpay-notify/1.0")
 	} else {
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, j.NotifyURL, bytes.NewReader([]byte(j.Payload)))
 		if err != nil {
@@ -240,6 +242,7 @@ func (s *NotifyService) deliverJob(ctx context.Context, j *ent.MerchantNotifyJob
 		req.Header.Set("X-MqPay-Notify", "1")
 		req.Header.Set("X-MqPay-Body-SHA256", sign.BodySHA256Hex([]byte(j.Payload)))
 	}
+	req.Header.Set("User-Agent", notifyHTTPUserAgent)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		s.failAttempt(ctx, j, err.Error())
