@@ -25,6 +25,48 @@ import (
 	"go.uber.org/fx"
 )
 
+// isTransientDBErr 识别可重试的库锁/死锁（易被易支付兜底成「订单创建失败」）。
+func isTransientDBErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, key := range []string{
+		"database is locked",
+		"sqlite_busy",
+		"deadlock",
+		"try restarting transaction",
+		"lock wait timeout",
+		"could not serialize",
+	} {
+		if strings.Contains(msg, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePickFailure 选码失败：库里其实有码但金额槽占满 → ErrBusy；完全无码 → ErrNoPayCode。
+func resolvePickFailure(ctx context.Context, tx *ent.Tx, accounts []*ent.PaymentAccount, channel string, amountCents int) error {
+	for _, acc := range accounts {
+		fixed, err := queryActivePayCode(ctx, tx, acc.ID, channel, "fixed", &amountCents)
+		if err != nil {
+			return err
+		}
+		if fixed != nil {
+			return ErrBusy
+		}
+		floatCode, err := queryActivePayCode(ctx, tx, acc.ID, channel, "float", nil)
+		if err != nil {
+			return err
+		}
+		if floatCode != nil {
+			return ErrBusy
+		}
+	}
+	return ErrNoPayCode
+}
+
 type OrderService struct {
 	db    *db.Client
 	rt    *runtimeconfig.RuntimeConfig
@@ -117,14 +159,9 @@ func (s *OrderService) Create(ctx context.Context, in CreateOrderInput) (*Create
 		return nil, ErrInsufficient
 	}
 
-	exists, err := s.db.Ent().Order.Query().
-		Where(order.UserIDEQ(u.ID), order.OutTradeNoEQ(in.OutTradeNo)).
-		Exist(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if exists {
-		return nil, ErrConflict
+	// 幂等：同商户同 out_trade_no 已存在且金额/渠道一致 → 直接复用（表单重复提交 / 浏览器后退重放）
+	if reused, e := s.reuseCompatibleOrder(ctx, u.ID, in); e != nil || reused != nil {
+		return reused, e
 	}
 
 	ttl := s.rt.PayLockTTLSeconds()
@@ -171,79 +208,137 @@ func (s *OrderService) Create(ctx context.Context, in CreateOrderInput) (*Create
 			offset = off
 			break
 		}
-		if chosenAcc == nil || chosenCode == nil {
-			return ErrNoPayCode
-		}
-
-		oid, err := snowflake.NextID()
-		if err != nil {
-			return err
-		}
-		notifyStyle := strings.ToLower(strings.TrimSpace(in.NotifyStyle))
-		if notifyStyle != "epay" {
-			notifyStyle = "open"
-		}
-		o, err := tx.Order.Create().
-			SetID(oid).
-			SetUserID(u.ID).
-			SetPurpose(PurposeCollect).
-			SetOutTradeNo(in.OutTradeNo).
-			SetAmountCents(in.AmountCents).
-			SetPayAmountCents(payAmount).
-			SetAdjustOffsetCents(offset).
-			SetChannel(in.Channel).
-			SetStatus("pending").
-			SetNotifyURL(in.NotifyURL).
-			SetReturnURL(in.ReturnURL).
-			SetNotifyStyle(notifyStyle).
-			SetAccessKey(strings.TrimSpace(in.AccessKey)).
-			SetProductName(strings.TrimSpace(in.ProductName)).
-			SetSitename(strings.TrimSpace(in.Sitename)).
-			SetParam(strings.TrimSpace(in.Param)).
-			SetPayCodeID(chosenCode.ID).
-			SetAccountID(chosenAcc.ID).
-			SetSettleType("auto").
-			SetExpireAt(expireAt).
-			Save(ctx)
-		if err != nil {
-			return err
-		}
-		lid, err := snowflake.NextID()
-		if err != nil {
-			return err
-		}
-		_, err = tx.AmountLock.Create().
-			SetID(lid).
-			SetUserID(u.ID).
-			SetChannel(in.Channel).
-			SetPayAmountCents(payAmount).
-			SetOrderID(o.ID).
-			SetLockedUntil(expireAt).
-			Save(ctx)
-		if err != nil {
-			return err
-		}
-
-		base := s.rt.PayPublicBaseURL()
-		expireIn := int64(0)
-		if o.ExpireAt != nil {
-			expireIn = int64(time.Until(*o.ExpireAt).Seconds())
-			if expireIn < 0 {
-				expireIn = 0
+			if chosenAcc == nil || chosenCode == nil {
+				return resolvePickFailure(ctx, tx, sorted, in.Channel, in.AmountCents)
 			}
+
+			oid, err := snowflake.NextID()
+			if err != nil {
+				return err
+			}
+			notifyStyle := strings.ToLower(strings.TrimSpace(in.NotifyStyle))
+			if notifyStyle != "epay" {
+				notifyStyle = "open"
+			}
+			notifyURL := strings.TrimSpace(in.NotifyURL)
+			if len(notifyURL) > 512 {
+				notifyURL = notifyURL[:512]
+			}
+			returnURL := strings.TrimSpace(in.ReturnURL)
+			if len(returnURL) > 512 {
+				returnURL = returnURL[:512]
+			}
+			o, err := tx.Order.Create().
+				SetID(oid).
+				SetUserID(u.ID).
+				SetPurpose(PurposeCollect).
+				SetOutTradeNo(in.OutTradeNo).
+				SetAmountCents(in.AmountCents).
+				SetPayAmountCents(payAmount).
+				SetAdjustOffsetCents(offset).
+				SetChannel(in.Channel).
+				SetStatus("pending").
+				SetNotifyURL(notifyURL).
+				SetReturnURL(returnURL).
+				SetNotifyStyle(notifyStyle).
+				SetAccessKey(strings.TrimSpace(in.AccessKey)).
+				SetProductName(strings.TrimSpace(in.ProductName)).
+				SetSitename(strings.TrimSpace(in.Sitename)).
+				SetParam(strings.TrimSpace(in.Param)).
+				SetPayCodeID(chosenCode.ID).
+				SetAccountID(chosenAcc.ID).
+				SetSettleType("auto").
+				SetExpireAt(expireAt).
+				Save(ctx)
+			if err != nil {
+				return err
+			}
+			lid, err := snowflake.NextID()
+			if err != nil {
+				return err
+			}
+			_, err = tx.AmountLock.Create().
+				SetID(lid).
+				SetUserID(u.ID).
+				SetChannel(in.Channel).
+				SetPayAmountCents(payAmount).
+				SetOrderID(o.ID).
+				SetLockedUntil(expireAt).
+				Save(ctx)
+			if err != nil {
+				return err
+			}
+
+			result = s.buildCreateResult(o, chosenCode, chosenAcc)
+			return nil
+		})
+		if err != nil {
+			// 并发双提：唯一键冲突时回落幂等复用，避免偶发「商户订单号已存在」
+			if ent.IsConstraintError(err) {
+				if reused, e := s.reuseCompatibleOrder(ctx, u.ID, in); e != nil || reused != nil {
+					return reused, e
+				}
+				// 非 out_trade_no 冲突或复用窗口未就绪 → 可重试繁忙，勿落「订单创建失败」
+				return nil, ErrBusy
+			}
+			if isTransientDBErr(err) {
+				return nil, ErrBusy
+			}
+			if ent.IsValidationError(err) {
+				return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+			}
+			return nil, err
 		}
-		result = &CreateOrderResult{
-			Order:       o,
-			PayCode:     chosenCode,
-			Account:     chosenAcc,
-			PayAmount:   payAmount,
-			CallbackURL: fmt.Sprintf("%s/app/push/%s", base, chosenAcc.CallbackID),
-			PayURL:      fmt.Sprintf("%s/checkout/%d", base, o.ID),
-			ExpireIn:    expireIn,
+		return result, nil
+	}
+
+// reuseCompatibleOrder 同商户 out_trade_no 已存在时：金额+渠道一致则复用；否则 ErrConflict。
+// 返回 (nil, nil) 表示尚不存在，可继续新建。
+func (s *OrderService) reuseCompatibleOrder(ctx context.Context, userID int64, in CreateOrderInput) (*CreateOrderResult, error) {
+	o, err := s.db.Ent().Order.Query().
+		Where(order.UserIDEQ(userID), order.OutTradeNoEQ(in.OutTradeNo)).
+		Only(ctx)
+	if err != nil {
+		if ent.IsNotFound(err) {
+			return nil, nil
 		}
-		return nil
-	})
-	return result, err
+		return nil, err
+	}
+	if o.AmountCents != in.AmountCents || o.Channel != in.Channel {
+		return nil, ErrConflict
+	}
+	var code *ent.PayCode
+	if o.PayCodeID != nil {
+		code, _ = s.db.Ent().PayCode.Get(ctx, *o.PayCodeID)
+	}
+	var acc *ent.PaymentAccount
+	if o.AccountID != nil {
+		acc, _ = s.db.Ent().PaymentAccount.Get(ctx, *o.AccountID)
+	}
+	return s.buildCreateResult(o, code, acc), nil
+}
+
+func (s *OrderService) buildCreateResult(o *ent.Order, code *ent.PayCode, acc *ent.PaymentAccount) *CreateOrderResult {
+	base := s.rt.PayPublicBaseURL()
+	expireIn := int64(0)
+	if o.ExpireAt != nil {
+		expireIn = int64(time.Until(*o.ExpireAt).Seconds())
+		if expireIn < 0 {
+			expireIn = 0
+		}
+	}
+	res := &CreateOrderResult{
+		Order:     o,
+		PayCode:   code,
+		Account:   acc,
+		PayAmount: o.PayAmountCents,
+		PayURL:    fmt.Sprintf("%s/checkout/%d", base, o.ID),
+		ExpireIn:  expireIn,
+	}
+	if acc != nil {
+		res.CallbackURL = fmt.Sprintf("%s/app/push/%s", base, acc.CallbackID)
+	}
+	return res
 }
 
 func prioritizeOnline(accounts []*ent.PaymentAccount) []*ent.PaymentAccount {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -53,33 +54,43 @@ func (h *EpayCompatHandler) Create(c *gin.Context) {
 		return
 	}
 
-	res, err := h.createEpayOrder(c, userID, accessKey, params)
-	if err != nil {
-		epayFail(c, params, mapEpayCreateMsg(err))
-		return
-	}
+		res, err := h.createEpayOrder(c, userID, accessKey, params)
+		if err != nil && errors.Is(err, service.ErrBusy) {
+			// 金额槽瞬时占满 / 库锁：短等后重试一次，压偶发「订单创建失败」
+			time.Sleep(80 * time.Millisecond)
+			res, err = h.createEpayOrder(c, userID, accessKey, params)
+		}
+		if err != nil {
+			slog.WarnContext(c.Request.Context(), "epay create failed",
+				"out_trade_no", strings.TrimSpace(params["out_trade_no"]),
+				"type", strings.TrimSpace(params["type"]),
+				"err", err.Error(),
+			)
+			epayFail(c, params, mapEpayCreateMsg(err))
+			return
+		}
 
-	payURL := res.PayURL
-	if payURL == "" {
-		base := trimRightSlash(h.rt.PayPublicBaseURL())
-		payURL = base + "/checkout/" + formatInt64(res.Order.ID)
+		payURL := res.PayURL
+		if payURL == "" {
+			base := trimRightSlash(h.rt.PayPublicBaseURL())
+			payURL = base + "/checkout/" + formatInt64(res.Order.ID)
+		}
+		data := gin.H{
+			"orderId":     formatInt64(res.Order.ID),
+			"outTradeNo":  res.Order.OutTradeNo,
+			"payType":     epay.ChannelToPayType(res.Order.Channel),
+			"price":       epay.FenToYuan(res.Order.AmountCents),
+			"reallyPrice": epay.FenToYuan(res.PayAmount),
+			"payUrl":      payURL,
+			"isAuto":      1,
+			"payPage":     "/checkout/" + formatInt64(res.Order.ID),
+		}
+		if epayWantsJSON(c, params) {
+			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "成功", "data": data})
+			return
+		}
+		c.Redirect(http.StatusFound, payURL)
 	}
-	data := gin.H{
-		"orderId":     formatInt64(res.Order.ID),
-		"outTradeNo":  res.Order.OutTradeNo,
-		"payType":     epay.ChannelToPayType(res.Order.Channel),
-		"price":       epay.FenToYuan(res.Order.AmountCents),
-		"reallyPrice": epay.FenToYuan(res.PayAmount),
-		"payUrl":      payURL,
-		"isAuto":      1,
-		"payPage":     "/checkout/" + formatInt64(res.Order.ID),
-	}
-	if epayWantsJSON(c, params) {
-		c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "成功", "data": data})
-		return
-	}
-	c.Redirect(http.StatusFound, payURL)
-}
 
 // Mapi POST/GET /mapi.php —— API 下单，响应含 payurl/qrcode/urlscheme。
 func (h *EpayCompatHandler) Mapi(c *gin.Context) {
@@ -98,15 +109,24 @@ func (h *EpayCompatHandler) Mapi(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "签名错误"})
 		return
 	}
-	res, err := h.createEpayOrder(c, userID, accessKey, params)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": mapEpayCreateMsg(err)})
-		return
-	}
-	payURL := res.PayURL
-	if payURL == "" {
-		payURL = trimRightSlash(h.rt.PayPublicBaseURL()) + "/checkout/" + formatInt64(res.Order.ID)
-	}
+		res, err := h.createEpayOrder(c, userID, accessKey, params)
+		if err != nil && errors.Is(err, service.ErrBusy) {
+			time.Sleep(80 * time.Millisecond)
+			res, err = h.createEpayOrder(c, userID, accessKey, params)
+		}
+		if err != nil {
+			slog.WarnContext(c.Request.Context(), "epay mapi create failed",
+				"out_trade_no", strings.TrimSpace(params["out_trade_no"]),
+				"type", strings.TrimSpace(params["type"]),
+				"err", err.Error(),
+			)
+			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": mapEpayCreateMsg(err)})
+			return
+		}
+		payURL := res.PayURL
+		if payURL == "" {
+			payURL = trimRightSlash(h.rt.PayPublicBaseURL()) + "/checkout/" + formatInt64(res.Order.ID)
+		}
 	out := gin.H{
 		"code":         1,
 		"msg":          "成功",
@@ -154,24 +174,28 @@ func (h *EpayCompatHandler) createEpayOrder(c *gin.Context, userID int64, access
 	if len(sitename) > 128 {
 		sitename = sitename[:128]
 	}
-	param := strings.TrimSpace(params["param"])
-	if len(param) > 256 {
-		param = param[:256]
+		param := strings.TrimSpace(params["param"])
+		if len(param) > 256 {
+			param = param[:256]
+		}
+		notifyURL := strings.TrimSpace(params["notify_url"])
+		if len(notifyURL) > 512 {
+			notifyURL = notifyURL[:512]
+		}
+		return h.orders.Create(c.Request.Context(), service.CreateOrderInput{
+			UserID:      userID,
+			OutTradeNo:  outTradeNo,
+			AmountCents: fen,
+			Channel:     ch,
+			NotifyURL:   notifyURL,
+			ReturnURL:   returnURL,
+			NotifyStyle: epay.NotifyStyleEpay,
+			AccessKey:   accessKey,
+			ProductName: name,
+			Sitename:    sitename,
+			Param:       param,
+		})
 	}
-	return h.orders.Create(c.Request.Context(), service.CreateOrderInput{
-		UserID:      userID,
-		OutTradeNo:  outTradeNo,
-		AmountCents: fen,
-		Channel:     ch,
-		NotifyURL:   strings.TrimSpace(params["notify_url"]),
-		ReturnURL:   returnURL,
-		NotifyStyle: epay.NotifyStyleEpay,
-		AccessKey:   accessKey,
-		ProductName: name,
-		Sitename:    sitename,
-		Param:       param,
-	})
-}
 
 // Status GET /api/order/status?orderId=
 func (h *EpayCompatHandler) Status(c *gin.Context) {
@@ -457,7 +481,10 @@ func mapEpayCreateMsg(err error) string {
 		return "手续费余额不足"
 	case errors.Is(err, service.ErrInvalid):
 		return "参数错误"
+	case ent.IsValidationError(err):
+		return "参数错误"
 	default:
+		// 兜底仍用固定文案；具体原因已打 slog，勿把内部错误原文回给浏览器
 		return "订单创建失败"
 	}
 }

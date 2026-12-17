@@ -187,7 +187,7 @@ func (s *RechargeService) createPlatformPayOrder(ctx context.Context, in createP
 			break
 		}
 		if chosenAcc == nil || chosenCode == nil {
-			return ErrNoPayCode
+			return resolvePickFailure(ctx, tx, sorted, channel, in.AmountCents)
 		}
 
 		oid, err := snowflake.NextID()
