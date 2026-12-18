@@ -1,13 +1,19 @@
 package v1
 
 import (
+	"bytes"
+	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +43,7 @@ func (h *EpayCompatHandler) Create(c *gin.Context) {
 	params := readEpayParams(c)
 	pid := strings.TrimSpace(params["pid"])
 	if pid == "" {
+		logMissingEpayPID(c, params)
 		epayFail(c, params, "缺少商户 ID")
 		return
 	}
@@ -54,49 +61,50 @@ func (h *EpayCompatHandler) Create(c *gin.Context) {
 		return
 	}
 
-		res, err := h.createEpayOrder(c, userID, accessKey, params)
-		if err != nil && errors.Is(err, service.ErrBusy) {
-			// 金额槽瞬时占满 / 库锁：短等后重试一次，压偶发「订单创建失败」
-			time.Sleep(80 * time.Millisecond)
-			res, err = h.createEpayOrder(c, userID, accessKey, params)
-		}
-		if err != nil {
-			slog.WarnContext(c.Request.Context(), "epay create failed",
-				"out_trade_no", strings.TrimSpace(params["out_trade_no"]),
-				"type", strings.TrimSpace(params["type"]),
-				"err", err.Error(),
-			)
-			epayFail(c, params, mapEpayCreateMsg(err))
-			return
-		}
-
-		payURL := res.PayURL
-		if payURL == "" {
-			base := trimRightSlash(h.rt.PayPublicBaseURL())
-			payURL = base + "/checkout/" + formatInt64(res.Order.ID)
-		}
-		data := gin.H{
-			"orderId":     formatInt64(res.Order.ID),
-			"outTradeNo":  res.Order.OutTradeNo,
-			"payType":     epay.ChannelToPayType(res.Order.Channel),
-			"price":       epay.FenToYuan(res.Order.AmountCents),
-			"reallyPrice": epay.FenToYuan(res.PayAmount),
-			"payUrl":      payURL,
-			"isAuto":      1,
-			"payPage":     "/checkout/" + formatInt64(res.Order.ID),
-		}
-		if epayWantsJSON(c, params) {
-			c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "成功", "data": data})
-			return
-		}
-		c.Redirect(http.StatusFound, payURL)
+	res, err := h.createEpayOrder(c, userID, accessKey, params)
+	if err != nil && errors.Is(err, service.ErrBusy) {
+		// 金额槽瞬时占满 / 库锁：短等后重试一次，压偶发「订单创建失败」
+		time.Sleep(80 * time.Millisecond)
+		res, err = h.createEpayOrder(c, userID, accessKey, params)
 	}
+	if err != nil {
+		slog.WarnContext(c.Request.Context(), "epay create failed",
+			"out_trade_no", strings.TrimSpace(params["out_trade_no"]),
+			"type", strings.TrimSpace(params["type"]),
+			"err", err.Error(),
+		)
+		epayFail(c, params, mapEpayCreateMsg(err))
+		return
+	}
+
+	payURL := res.PayURL
+	if payURL == "" {
+		base := trimRightSlash(h.rt.PayPublicBaseURL())
+		payURL = base + "/checkout/" + formatInt64(res.Order.ID)
+	}
+	data := gin.H{
+		"orderId":     formatInt64(res.Order.ID),
+		"outTradeNo":  res.Order.OutTradeNo,
+		"payType":     epay.ChannelToPayType(res.Order.Channel),
+		"price":       epay.FenToYuan(res.Order.AmountCents),
+		"reallyPrice": epay.FenToYuan(res.PayAmount),
+		"payUrl":      payURL,
+		"isAuto":      1,
+		"payPage":     "/checkout/" + formatInt64(res.Order.ID),
+	}
+	if epayWantsJSON(c, params) {
+		c.JSON(http.StatusOK, gin.H{"code": 1, "msg": "成功", "data": data})
+		return
+	}
+	c.Redirect(http.StatusFound, payURL)
+}
 
 // Mapi POST/GET /mapi.php —— API 下单，响应含 payurl/qrcode/urlscheme。
 func (h *EpayCompatHandler) Mapi(c *gin.Context) {
 	params := readEpayParams(c)
 	pid := strings.TrimSpace(params["pid"])
 	if pid == "" {
+		logMissingEpayPID(c, params)
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "缺少商户 ID"})
 		return
 	}
@@ -109,24 +117,24 @@ func (h *EpayCompatHandler) Mapi(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "签名错误"})
 		return
 	}
-		res, err := h.createEpayOrder(c, userID, accessKey, params)
-		if err != nil && errors.Is(err, service.ErrBusy) {
-			time.Sleep(80 * time.Millisecond)
-			res, err = h.createEpayOrder(c, userID, accessKey, params)
-		}
-		if err != nil {
-			slog.WarnContext(c.Request.Context(), "epay mapi create failed",
-				"out_trade_no", strings.TrimSpace(params["out_trade_no"]),
-				"type", strings.TrimSpace(params["type"]),
-				"err", err.Error(),
-			)
-			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": mapEpayCreateMsg(err)})
-			return
-		}
-		payURL := res.PayURL
-		if payURL == "" {
-			payURL = trimRightSlash(h.rt.PayPublicBaseURL()) + "/checkout/" + formatInt64(res.Order.ID)
-		}
+	res, err := h.createEpayOrder(c, userID, accessKey, params)
+	if err != nil && errors.Is(err, service.ErrBusy) {
+		time.Sleep(80 * time.Millisecond)
+		res, err = h.createEpayOrder(c, userID, accessKey, params)
+	}
+	if err != nil {
+		slog.WarnContext(c.Request.Context(), "epay mapi create failed",
+			"out_trade_no", strings.TrimSpace(params["out_trade_no"]),
+			"type", strings.TrimSpace(params["type"]),
+			"err", err.Error(),
+		)
+		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": mapEpayCreateMsg(err)})
+		return
+	}
+	payURL := res.PayURL
+	if payURL == "" {
+		payURL = trimRightSlash(h.rt.PayPublicBaseURL()) + "/checkout/" + formatInt64(res.Order.ID)
+	}
 	out := gin.H{
 		"code":         1,
 		"msg":          "成功",
@@ -174,28 +182,28 @@ func (h *EpayCompatHandler) createEpayOrder(c *gin.Context, userID int64, access
 	if len(sitename) > 128 {
 		sitename = sitename[:128]
 	}
-		param := strings.TrimSpace(params["param"])
-		if len(param) > 256 {
-			param = param[:256]
-		}
-		notifyURL := strings.TrimSpace(params["notify_url"])
-		if len(notifyURL) > 512 {
-			notifyURL = notifyURL[:512]
-		}
-		return h.orders.Create(c.Request.Context(), service.CreateOrderInput{
-			UserID:      userID,
-			OutTradeNo:  outTradeNo,
-			AmountCents: fen,
-			Channel:     ch,
-			NotifyURL:   notifyURL,
-			ReturnURL:   returnURL,
-			NotifyStyle: epay.NotifyStyleEpay,
-			AccessKey:   accessKey,
-			ProductName: name,
-			Sitename:    sitename,
-			Param:       param,
-		})
+	param := strings.TrimSpace(params["param"])
+	if len(param) > 256 {
+		param = param[:256]
 	}
+	notifyURL := strings.TrimSpace(params["notify_url"])
+	if len(notifyURL) > 512 {
+		notifyURL = notifyURL[:512]
+	}
+	return h.orders.Create(c.Request.Context(), service.CreateOrderInput{
+		UserID:      userID,
+		OutTradeNo:  outTradeNo,
+		AmountCents: fen,
+		Channel:     ch,
+		NotifyURL:   notifyURL,
+		ReturnURL:   returnURL,
+		NotifyStyle: epay.NotifyStyleEpay,
+		AccessKey:   accessKey,
+		ProductName: name,
+		Sitename:    sitename,
+		Param:       param,
+	})
+}
 
 // Status GET /api/order/status?orderId=
 func (h *EpayCompatHandler) Status(c *gin.Context) {
@@ -380,11 +388,33 @@ func epayOrderRow(o *ent.Order) gin.H {
 
 func readEpayParams(c *gin.Context) map[string]string {
 	out := map[string]string{}
-	_ = c.Request.ParseForm()
-	mergeEpayValues(out, c.Request.Form)
-	mergeEpayValues(out, c.Request.URL.Query())
-	// JSON body（少数客户端）
-	if strings.Contains(c.GetHeader("Content-Type"), "application/json") {
+	req := c.Request
+	if req == nil {
+		return out
+	}
+	media := epayMediaType(req.Header.Get("Content-Type"))
+	switch media {
+	case "multipart/form-data":
+		// ParseForm 对 multipart 不读正文，只调它会把 pid 读丢。
+		_ = req.ParseMultipartForm(8 << 20)
+	default:
+		_ = req.ParseForm()
+	}
+	mergeEpayValues(out, req.PostForm)
+	if req.MultipartForm != nil {
+		mergeEpayValues(out, req.MultipartForm.Value)
+	}
+	mergeEpayValues(out, req.Form)
+	if req.URL != nil {
+		mergeEpayValues(out, req.URL.Query())
+	}
+	// 正文不是表单类型时 ParseForm 不会读 body（微信等偶发 text/plain 或空 Content-Type）。
+	if media != "application/x-www-form-urlencoded" && media != "multipart/form-data" && media != "application/json" &&
+		req.Body != nil && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		raw, _ := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+		mergeEpayRawBody(out, raw)
+	}
+	if media == "application/json" {
 		var body map[string]interface{}
 		if c.ShouldBindJSON(&body) == nil {
 			for k, v := range body {
@@ -393,30 +423,108 @@ func readEpayParams(c *gin.Context) map[string]string {
 				}
 				switch t := v.(type) {
 				case string:
-					if _, exists := out[k]; !exists {
-						out[k] = t
-					}
+					mergeEpayOne(out, k, t)
 				default:
-					if _, exists := out[k]; !exists {
-						out[k] = strings.TrimSpace(stringifyEpay(t))
-					}
+					mergeEpayOne(out, k, stringifyEpay(t))
 				}
+			}
+		}
+	}
+	// 个别客户端把商户号写成 PID。改名后不能留两份，否则验签会多一个字段。
+	if strings.TrimSpace(out["pid"]) == "" {
+		for _, k := range []string{"PID", "Pid"} {
+			if v := strings.TrimSpace(out[k]); v != "" {
+				out["pid"] = v
+				delete(out, k)
+				break
 			}
 		}
 	}
 	return out
 }
 
+func epayMediaType(ct string) string {
+	media, _, err := mime.ParseMediaType(ct)
+	if err != nil || media == "" {
+		return strings.ToLower(strings.TrimSpace(ct))
+	}
+	return strings.ToLower(media)
+}
+
+func mergeEpayRawBody(dst map[string]string, raw []byte) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return
+	}
+	if raw[0] == '{' {
+		var body map[string]interface{}
+		if json.Unmarshal(raw, &body) != nil {
+			return
+		}
+		for k, v := range body {
+			if v == nil {
+				continue
+			}
+			switch t := v.(type) {
+			case string:
+				mergeEpayOne(dst, k, t)
+			default:
+				mergeEpayOne(dst, k, stringifyEpay(t))
+			}
+		}
+		return
+	}
+	if vs, err := url.ParseQuery(string(raw)); err == nil {
+		mergeEpayValues(dst, vs)
+	}
+}
+
 func mergeEpayValues(dst map[string]string, src url.Values) {
 	for k, vs := range src {
-		if len(vs) == 0 {
-			continue
+		for _, v := range vs {
+			if mergeEpayOne(dst, k, v) {
+				break
+			}
 		}
-		if _, ok := dst[k]; ok {
-			continue
-		}
-		dst[k] = vs[0]
 	}
+}
+
+// mergeEpayOne 只写入非空值，且不覆盖已有非空值。
+// 地址栏里的空 pid= 不能盖掉正文里的商户号。
+func mergeEpayOne(dst map[string]string, key, value string) bool {
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+	if key == "" || value == "" {
+		return false
+	}
+	if cur := strings.TrimSpace(dst[key]); cur != "" {
+		return true
+	}
+	dst[key] = value
+	return true
+}
+
+func logMissingEpayPID(c *gin.Context, params map[string]string) {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	ctx := context.Background()
+	method, ct := "", ""
+	query := false
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+		method = c.Request.Method
+		ct = c.GetHeader("Content-Type")
+		query = c.Request.URL != nil && c.Request.URL.RawQuery != ""
+	}
+	slog.WarnContext(ctx, "epay missing pid",
+		"method", method,
+		"content_type", ct,
+		"has_query", query,
+		"keys", strings.Join(keys, ","),
+	)
 }
 
 func stringifyEpay(v interface{}) string {
