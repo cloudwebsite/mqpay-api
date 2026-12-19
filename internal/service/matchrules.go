@@ -52,7 +52,7 @@ type MatchTemplate struct {
 
 func DefaultAppMatchRules() AppMatchRules {
 	return AppMatchRules{
-		Version: 4,
+		Version: 5,
 		WatchPackages: map[string]string{
 			"wechat": "com.tencent.mm",
 			"alipay": "com.eg.android.AlipayGphone",
@@ -114,6 +114,11 @@ func defaultMatchTemplates() []MatchTemplate {
 			ID: "alipay_pay_notify", Channel: "alipay", Pkg: "com.eg.android.AlipayGphone",
 			TitleEquals: []string{"收款通知"}, ContentContainsAny: []string{"通过扫码向你付款"}, MoneyFrom: "content",
 		},
+		// 商家「店员通」：标题固定「店员通」，金额在正文「支付宝成功收款xx元」
+		{
+			ID: "alipay_dianyuantong", Channel: "alipay", Pkg: "com.eg.android.AlipayGphone",
+			TitleEquals: []string{"店员通"}, ContentContainsAny: []string{"成功收款"}, MoneyFrom: "content",
+		},
 		{
 			ID: "wechat_pay", Channel: "wechat", Pkg: "com.tencent.mm",
 			TitleEquals: []string{"微信支付"}, ContentContainsAny: []string{"微信支付收款", "二维码赞赏到账"}, MoneyFrom: "content",
@@ -151,16 +156,16 @@ func (s *PlatformService) GetAppMatchRules(ctx context.Context) (AppMatchRules, 
 	if err := json.Unmarshal([]byte(raw), &rules); err != nil {
 		return DefaultAppMatchRules(), nil
 	}
-	// 旧库：version<4 / 无 templates / 仍含裸忽略词 → 一次性重置为 v4 默认并落库
+	// 旧库：version<5 / 无 templates / 仍含裸忽略词 → 一次性重置为当前默认并落库
 	if matchRulesNeedV4Reset(raw, rules) {
 		return s.ResetAppMatchRules(ctx)
 	}
 	return normalizeMatchRules(rules), nil
 }
 
-// matchRulesNeedV4Reset 判断存库 JSON 是否仍是 v4 之前形态（需自动重置）。
+// matchRulesNeedV4Reset 判断存库 JSON 是否仍是当前默认之前形态（需自动重置；含缺店员通的 v4）。
 func matchRulesNeedV4Reset(raw string, parsed AppMatchRules) bool {
-	if parsed.Version > 0 && parsed.Version < 4 {
+	if parsed.Version > 0 && parsed.Version < 5 {
 		return true
 	}
 	var probe map[string]json.RawMessage

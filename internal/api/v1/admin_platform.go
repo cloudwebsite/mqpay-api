@@ -47,7 +47,7 @@ func (h *AdminPlatformHandler) GetMatchRules(c *gin.Context) {
 	}
 		c.JSON(http.StatusOK, gin.H{
 			"rules": rules,
-			"hint":  "v4 以 templates（包名→官方标题→正文）为主匹配；忽略词勿用裸「提现/账单/活动」。推送 title 必填。旧规则（version<4 / 无 templates / 裸忽略词）读取时会自动重置为默认。",
+			"hint":  "v5 以 templates（包名→官方标题→正文）为主匹配，含支付宝店员通；忽略词勿用裸「提现/账单/活动」。推送 title 必填。旧规则（version<5 / 无 templates / 裸忽略词）读取时会自动重置为默认。",
 		})
 }
 

@@ -131,7 +131,7 @@ export type AppMatchRules = {
   outbound_keywords?: string[]
   sanitize_patterns: string[]
   amount_patterns: AmountPattern[]
-  /** v4 主匹配路径；表单未编辑时原样回传 */
+  /** v5 主匹配路径；表单未编辑时原样回传 */
   templates?: MatchTemplate[]
 }
 
